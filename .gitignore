@@ -1,0 +1,28 @@
+# Docs
+docs/planning.md
+
+# Binary
+kdiff
+dist/
+
+# Go
+*.test
+*.out
+coverage.html
+coverage.txt
+
+# Goreleaser
+.goreleaser.yaml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Env
+.env
