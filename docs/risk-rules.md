@@ -26,13 +26,13 @@ Rules are evaluated in order. A single field change can trigger multiple rules (
 
 ---
 
-## `image-tag-latest` — HIGH
+## `image-unpinned` — HIGH
 
-**Trigger:** An image in the after manifest uses the `:latest` tag, or has no tag at all (which resolves to `:latest`).
+**Trigger:** An image in the after manifest is not reproducible — it uses the `:latest` tag, or has no tag at all (bare `nginx` resolves to `nginx:latest`).
 
-**Rationale:** `:latest` is not a reproducible reference. Two deploys using `:latest` can pull different images. You cannot reliably roll back to a previous `:latest` because the tag is mutable. Pinning to a digest or a specific version tag is the correct practice.
+**Rationale:** A non-reproducible image reference means two deploys can pull different binaries. You cannot roll back reliably because the tag is mutable. The emitted message distinguishes the two cases: `uses the :latest tag` vs `has no tag (resolves to :latest)`.
 
-**Edge cases:** Images referenced by digest (`image@sha256:...`) are not flagged — a digest is immutable and reproducible. This rule fires on both new and changed images; even if an image was already `:latest` before, it remains a risk.
+**Edge cases:** Images referenced by digest (`image@sha256:...`) are not flagged — a digest is content-addressed and immutable by definition. This rule fires on both new and changed images; even if the image was already unpinned before, it remains a risk worth surfacing.
 
 ---
 
@@ -42,7 +42,7 @@ Rules are evaluated in order. A single field change can trigger multiple rules (
 
 **Rationale:** Image changes are the most common source of production incidents. A new image may introduce a broken binary, a missing dependency, a changed default configuration, or a regression. Medium rather than high because image changes are also the most routine part of a deploy — the intent is to surface the change prominently, not to treat every deploy as dangerous.
 
-**Edge cases:** If the image also triggers `image-tag-latest`, both flags are emitted. The operator sees both: that the image changed, and that it changed to an unpinned tag.
+**Edge cases:** If the image also triggers `image-unpinned`, both flags are emitted. The operator sees both: that the image changed, and that it changed to a non-reproducible reference.
 
 ---
 
