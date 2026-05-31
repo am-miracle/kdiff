@@ -106,6 +106,20 @@ func TestImageChanged_NotFiredWhenSame(t *testing.T) {
 	}
 }
 
+func TestImageChanged_NonStringDoesNotPanic(t *testing.T) {
+	// image: [bad] in YAML parses as []any, not string. Comparing two non-comparable
+	// interface{} values with != panics; the rule must skip them cleanly.
+	c := modified(diff.FieldChange{
+		Path:   diff.ParsePath("spec.template.spec.containers.api.image"),
+		Before: []any{"bad"},
+		After:  []any{"other"},
+	})
+	flags := ruleImageChanged(c)
+	if len(flags) != 0 {
+		t.Fatalf("expected no flags for non-string image values, got %v", flags)
+	}
+}
+
 // env-var-removed
 
 func TestEnvVarRemoved(t *testing.T) {
@@ -120,6 +134,18 @@ func TestEnvVarRemoved_NotFiredWhenChanged(t *testing.T) {
 	flags := ruleEnvVarRemoved(modified(field("spec.template.spec.containers.api.env.DATABASE_URL", "postgres://old", "postgres://new")))
 	if len(flags) != 0 {
 		t.Fatalf("expected no flags when env var changed (not removed), got %v", flags)
+	}
+}
+
+func TestEnvVarRemoved_WholeEnvKeyRemoved(t *testing.T) {
+	flags := ruleEnvVarRemoved(modified(field("spec.template.spec.containers.api.env", []any{
+		map[string]any{"name": "DATABASE_URL", "value": "postgres://db"},
+	}, nil)))
+	if len(flags) != 1 || flags[0].Severity != High || flags[0].Rule != "env-var-removed" {
+		t.Fatalf("expected one HIGH env-var-removed flag when entire env key is removed, got %v", flags)
+	}
+	if flags[0].Message != "all environment variables removed" {
+		t.Errorf("unexpected message: %q", flags[0].Message)
 	}
 }
 
@@ -205,6 +231,15 @@ func TestVolumeMountRemoved(t *testing.T) {
 func TestVolumeMountRemoved_NotFiredWhenAdded(t *testing.T) {
 	if flags := ruleVolumeMountRemoved(modified(field("spec.template.spec.containers.api.volumeMounts./data", nil, map[string]any{}))); len(flags) != 0 {
 		t.Fatalf("expected no flags when volume mount is added, got %v", flags)
+	}
+}
+
+func TestVolumeMountRemoved_WholeListRemoved(t *testing.T) {
+	flags := ruleVolumeMountRemoved(modified(field("spec.template.spec.containers.api.volumeMounts", []any{
+		map[string]any{"name": "config", "mountPath": "/etc/api"},
+	}, nil)))
+	if len(flags) != 1 || flags[0].Severity != High {
+		t.Fatalf("expected one HIGH flag when all volume mounts are removed, got %v", flags)
 	}
 }
 

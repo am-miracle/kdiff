@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/am-miracle/kdiff/internal/loader"
@@ -40,12 +41,187 @@ func findField(changes []FieldChange, pathStr string) *FieldChange {
 	return nil
 }
 
+// --- CheckDuplicates ---
+
+func TestCheckDuplicates_Empty(t *testing.T) {
+	if err := CheckDuplicates(nil); err != nil {
+		t.Fatalf("expected no error for empty slice, got %v", err)
+	}
+}
+
+func TestCheckDuplicates_NoDuplicates(t *testing.T) {
+	resources := []parser.Resource{
+		{Kind: "Deployment", Namespace: "prod", Name: "api"},
+		{Kind: "Service", Namespace: "prod", Name: "api"},
+		{Kind: "Deployment", Namespace: "staging", Name: "api"},
+	}
+	if err := CheckDuplicates(resources); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+}
+
+func TestCheckDuplicates_SingleDuplicate(t *testing.T) {
+	resources := []parser.Resource{
+		{Kind: "Deployment", Namespace: "prod", Name: "api"},
+		{Kind: "Deployment", Namespace: "prod", Name: "api"},
+	}
+	err := CheckDuplicates(resources)
+	if err == nil {
+		t.Fatal("expected error for duplicate resource, got nil")
+	}
+	if !strings.Contains(err.Error(), "Deployment/prod/api") {
+		t.Errorf("error should name the duplicate resource, got: %v", err)
+	}
+}
+
+func TestCheckDuplicates_OmittedNamespaceMatchesExplicitDefault(t *testing.T) {
+	resources := []parser.Resource{
+		{Kind: "Deployment", Namespace: "", Name: "api"},
+		{Kind: "Deployment", Namespace: "default", Name: "api"},
+	}
+
+	err := CheckDuplicates(resources)
+	if err == nil {
+		t.Fatal("expected error for omitted vs explicit default namespace duplicate, got nil")
+	}
+	if !strings.Contains(err.Error(), "Deployment/default/api") {
+		t.Errorf("error should report canonical default namespace identity, got: %v", err)
+	}
+}
+
+func TestCheckDuplicates_TriplicateReportedOnce(t *testing.T) {
+	resources := []parser.Resource{
+		{Kind: "Deployment", Name: "api"},
+		{Kind: "Deployment", Name: "api"},
+		{Kind: "Deployment", Name: "api"},
+	}
+	err := CheckDuplicates(resources)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	// The same identity must appear only once in the error message.
+	count := strings.Count(err.Error(), "Deployment/default/api")
+	if count != 1 {
+		t.Errorf("expected identity to appear once in error, got %d: %v", count, err)
+	}
+}
+
+func TestCheckDuplicates_MultipleDifferentDuplicates(t *testing.T) {
+	resources := []parser.Resource{
+		{Kind: "Deployment", Name: "api"},
+		{Kind: "Service", Name: "api"},
+		{Kind: "Deployment", Name: "api"},
+		{Kind: "Service", Name: "api"},
+	}
+	err := CheckDuplicates(resources)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "Deployment/default/api") {
+		t.Errorf("error should mention Deployment/default/api, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "Service/default/api") {
+		t.Errorf("error should mention Service/default/api, got: %v", err)
+	}
+}
+
+func TestCheckDuplicates_NamespacedKindsReportCanonicalDefaultNamespace(t *testing.T) {
+	resources := []parser.Resource{
+		{Kind: "ConfigMap", Name: "config"},
+		{Kind: "ConfigMap", Name: "config"},
+	}
+	err := CheckDuplicates(resources)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "ConfigMap/default/config") {
+		t.Errorf("expected ConfigMap/default/config in error, got: %v", err)
+	}
+}
+
+func TestCheckDuplicates_ClusterScopedDefaultNamespaceStillDistinct(t *testing.T) {
+	resources := []parser.Resource{
+		{Kind: "Node", Namespace: "", Name: "worker-1"},
+		{Kind: "Node", Namespace: "default", Name: "worker-1"},
+	}
+
+	if err := CheckDuplicates(resources); err != nil {
+		t.Fatalf("expected no duplicate error for cluster-scoped raw namespace mismatch, got %v", err)
+	}
+}
+
 // --- resource-level ---
 
 func TestCompare_IdenticalFiles_NoChanges(t *testing.T) {
 	r := mustLoad(t, "../../testdata/before/service.yaml")
 	if changes := Compare(r, r); len(changes) != 0 {
 		t.Fatalf("expected 0 changes for identical input, got %d", len(changes))
+	}
+}
+
+func TestCompare_OmittedNamespaceMatchesExplicitDefault(t *testing.T) {
+	// A manifest that omits metadata.namespace and one that sets it to "default"
+	// describe the same resource. The differ must match them rather than
+	// producing a false Added + Removed pair.
+	withoutNS := parser.Resource{
+		Kind: "Deployment", Namespace: "", Name: "api",
+		Body: map[string]any{"spec": map[string]any{"replicas": 3}},
+	}
+	withDefault := parser.Resource{
+		Kind: "Deployment", Namespace: "default", Name: "api",
+		Body: map[string]any{"spec": map[string]any{"replicas": 3}},
+	}
+
+	changes := Compare([]parser.Resource{withoutNS}, []parser.Resource{withDefault})
+	if len(changes) != 0 {
+		t.Errorf("expected no changes (same resource), got %d: %+v", len(changes), changes)
+	}
+}
+
+func TestCompare_OmittedNamespaceDoesNotProduceModified(t *testing.T) {
+	// When the raw bodies differ only because one includes metadata.namespace: "default"
+	// and the other omits it, there must be zero changes — not a false Modified.
+	// This is the realistic parsed case; the previous test used synthetic bodies
+	// without a metadata map and did not catch this.
+	withoutNS := parser.Resource{
+		Kind: "Deployment", Namespace: "", Name: "api",
+		Body: map[string]any{
+			"kind":     "Deployment",
+			"metadata": map[string]any{"name": "api"},
+			"spec":     map[string]any{"replicas": 3},
+		},
+	}
+	withDefault := parser.Resource{
+		Kind: "Deployment", Namespace: "default", Name: "api",
+		Body: map[string]any{
+			"kind":     "Deployment",
+			"metadata": map[string]any{"name": "api", "namespace": "default"},
+			"spec":     map[string]any{"replicas": 3},
+		},
+	}
+
+	changes := Compare([]parser.Resource{withoutNS}, []parser.Resource{withDefault})
+	if len(changes) != 0 {
+		t.Errorf("expected no changes when only difference is omitted vs explicit 'default' namespace, got %d: %+v", len(changes), changes)
+	}
+}
+
+func TestCompare_ClusterScopedDoesNotMatchExplicitDefault(t *testing.T) {
+	withoutNS := parser.Resource{
+		Kind: "Node", Namespace: "", Name: "worker-1",
+		Body: map[string]any{"spec": map[string]any{}},
+	}
+	withDefault := parser.Resource{
+		Kind: "Node", Namespace: "default", Name: "worker-1",
+		Body: map[string]any{"spec": map[string]any{}},
+	}
+
+	changes := Compare([]parser.Resource{withoutNS}, []parser.Resource{withDefault})
+	if len(changes) != 2 {
+		t.Fatalf("expected Removed + Added for cluster-scoped namespace mismatch, got %d: %+v", len(changes), changes)
+	}
+	if changes[0].Type != Removed || changes[1].Type != Added {
+		t.Fatalf("expected Removed then Added, got %+v", changes)
 	}
 }
 
@@ -265,6 +441,33 @@ func TestDiffBodies_NamedListItem_Removed(t *testing.T) {
 	}
 	if found != nil && found.After != nil {
 		t.Errorf("After should be nil for a removed named-list item")
+	}
+}
+
+func TestDiffBodies_MixedNamedListFallsBackToWholeListDiff(t *testing.T) {
+	before := map[string]any{
+		"spec": map[string]any{
+			"containers": []any{
+				map[string]any{"name": "api", "image": "api:v1"},
+				map[string]any{"image": "sidecar:v1"},
+			},
+		},
+	}
+	after := map[string]any{
+		"spec": map[string]any{
+			"containers": []any{
+				map[string]any{"name": "api", "image": "api:v2"},
+				map[string]any{"image": "sidecar:v1"},
+			},
+		},
+	}
+
+	changes := diffBodies(before, after)
+	if len(changes) != 1 {
+		t.Fatalf("expected one whole-list change, got %d: %v", len(changes), changes)
+	}
+	if got := changes[0].Path.String(); got != "spec.containers" {
+		t.Fatalf("expected fallback path spec.containers, got %q", got)
 	}
 }
 

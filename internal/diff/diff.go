@@ -1,7 +1,7 @@
 package diff
 
 import (
-	"reflect"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -30,7 +30,7 @@ func (p FieldPath) String() string {
 	return strings.Join(parts, ".")
 }
 
-// last returns the final segment of the path, or a zero PathSegment if empty.
+// Last returns the final segment of the path, or a zero PathSegment if empty.
 func (p FieldPath) Last() PathSegment {
 	if len(p) == 0 {
 		return PathSegment{}
@@ -91,8 +91,6 @@ func ParsePath(s string) FieldPath {
 	return path
 }
 
-// -----------------------------------------------------------------------
-
 type ChangeType int
 
 const (
@@ -101,18 +99,12 @@ const (
 	Added                      // resource absent in before, present in after
 )
 
-// FieldChange records a single field that differs between before and after.
-// A nil Before means the field was added; a nil After means it was removed.
-// See the path encoding contract on FieldPath for how paths are constructed.
 type FieldChange struct {
 	Path   FieldPath
 	Before any
 	After  any
 }
 
-// Change is one entry per resource that was added, removed, or modified.
-// Unchanged resources produce no Change. For Modified changes, Fields
-// contains every leaf value that differed.
 type Change struct {
 	Kind      string
 	Namespace string
@@ -127,47 +119,109 @@ type resourceKey struct {
 	Name      string
 }
 
+var clusterScopedKinds = map[string]bool{
+	"APIService":                    true,
+	"CSIDriver":                     true,
+	"CSINode":                       true,
+	"ClusterRole":                   true,
+	"ClusterRoleBinding":            true,
+	"CustomResourceDefinition":      true,
+	"IngressClass":                  true,
+	"MutatingWebhookConfiguration":  true,
+	"Namespace":                     true,
+	"Node":                          true,
+	"PersistentVolume":              true,
+	"PriorityClass":                 true,
+	"RuntimeClass":                  true,
+	"StorageClass":                  true,
+	"ValidatingAdmissionPolicy":     true,
+	"ValidatingWebhookConfiguration": true,
+	"VolumeAttachment":              true,
+}
+
 func keyOf(r parser.Resource) resourceKey {
 	return resourceKey{Kind: r.Kind, Namespace: r.Namespace, Name: r.Name}
 }
 
-// compare matches resources by identity and returns one Change per resource
+func canonicalNamespace(kind, namespace string) string {
+	if clusterScopedKinds[kind] {
+		return namespace
+	}
+	if namespace == "" {
+		return "default"
+	}
+	return namespace
+}
+
+func canonicalKeyOf(r parser.Resource) resourceKey {
+	return resourceKey{
+		Kind:      r.Kind,
+		Namespace: canonicalNamespace(r.Kind, r.Namespace),
+		Name:      r.Name,
+	}
+}
+
+// CheckDuplicates returns an error if any two resources in the slice share the
+// same Kind/Namespace/Name identity. Kubernetes treats duplicates as undefined
+// behaviour; a diff against silently-overwritten data would be misleading.
+func CheckDuplicates(resources []parser.Resource) error {
+	seen := make(map[resourceKey]struct{}, len(resources))
+	reported := make(map[resourceKey]struct{})
+	var dups []string
+	for _, r := range resources {
+		k := canonicalKeyOf(r)
+		if _, exists := seen[k]; exists {
+			if _, already := reported[k]; !already {
+				reported[k] = struct{}{}
+				dups = append(dups, resourceKeyID(k))
+			}
+		} else {
+			seen[k] = struct{}{}
+		}
+	}
+	if len(dups) == 0 {
+		return nil
+	}
+	if len(dups) == 1 {
+		return fmt.Errorf("duplicate resource: %s", dups[0])
+	}
+	return fmt.Errorf("duplicate resources: %s", strings.Join(dups, ", "))
+}
+
+func resourceKeyID(k resourceKey) string {
+	if k.Namespace == "" {
+		return k.Kind + "/" + k.Name
+	}
+	return k.Kind + "/" + k.Namespace + "/" + k.Name
+}
+
+// Compare matches resources by identity and returns one Change per resource
 // that was added, removed, or modified. Unchanged resources produce no entry.
 func Compare(before, after []parser.Resource) []Change {
 	beforeMap := make(map[resourceKey]parser.Resource, len(before))
 	for _, r := range before {
-		beforeMap[keyOf(r)] = r
+		beforeMap[canonicalKeyOf(r)] = r
 	}
 
 	afterMap := make(map[resourceKey]parser.Resource, len(after))
 	for _, r := range after {
-		afterMap[keyOf(r)] = r
+		afterMap[canonicalKeyOf(r)] = r
 	}
 
 	var changes []Change
+	matchedAfter := make(map[resourceKey]bool, len(afterMap))
 
 	for k, r := range beforeMap {
-		if _, ok := afterMap[k]; !ok {
+		afterR, ok := afterMap[k]
+		if !ok {
 			changes = append(changes, Change{
 				Kind: r.Kind, Namespace: r.Namespace, Name: r.Name, Type: Removed,
 			})
-		}
-	}
-
-	for k, r := range afterMap {
-		if _, ok := beforeMap[k]; !ok {
-			changes = append(changes, Change{
-				Kind: r.Kind, Namespace: r.Namespace, Name: r.Name, Type: Added,
-			})
-		}
-	}
-
-	for k, afterR := range afterMap {
-		beforeR, ok := beforeMap[k]
-		if !ok {
 			continue
 		}
-		fields := diffBodies(beforeR.Body, afterR.Body)
+		matchedAfter[k] = true
+
+		fields := diffBodies(bodyForDiff(r.Body), bodyForDiff(afterR.Body))
 		if len(fields) > 0 {
 			changes = append(changes, Change{
 				Kind:      afterR.Kind,
@@ -177,6 +231,15 @@ func Compare(before, after []parser.Resource) []Change {
 				Fields:    fields,
 			})
 		}
+	}
+
+	for k, r := range afterMap {
+		if matchedAfter[k] {
+			continue
+		}
+		changes = append(changes, Change{
+			Kind: r.Kind, Namespace: r.Namespace, Name: r.Name, Type: Added,
+		})
 	}
 
 	sort.Slice(changes, func(i, j int) bool {
@@ -194,132 +257,4 @@ func Compare(before, after []parser.Resource) []Change {
 	})
 
 	return changes
-}
-
-// diffBodies returns all FieldChanges between two resource bodies.
-// Results are sorted by path string for deterministic output.
-func diffBodies(before, after map[string]any) []FieldChange {
-	changes := walkMaps(nil, before, after)
-	sort.Slice(changes, func(i, j int) bool {
-		return changes[i].Path.String() < changes[j].Path.String()
-	})
-	return changes
-}
-
-func walkMaps(path FieldPath, before, after map[string]any) []FieldChange {
-	var changes []FieldChange
-
-	for key, beforeVal := range before {
-		child := appendSeg(path, PathSegment{Kind: SegmentField, Value: key})
-		if afterVal, ok := after[key]; ok {
-			changes = append(changes, walkValues(child, beforeVal, afterVal)...)
-		} else {
-			// Key exists in before, absent in after: emit removal at this level.
-			// Do not recurse — the contract requires one FieldChange per removed
-			// object, not one per child field.
-			changes = append(changes, FieldChange{Path: child, Before: beforeVal})
-		}
-	}
-
-	for key, afterVal := range after {
-		if _, ok := before[key]; !ok {
-			child := appendSeg(path, PathSegment{Kind: SegmentField, Value: key})
-			changes = append(changes, FieldChange{Path: child, After: afterVal})
-		}
-	}
-
-	return changes
-}
-
-func walkValues(path FieldPath, before, after any) []FieldChange {
-	if reflect.DeepEqual(before, after) {
-		return nil
-	}
-
-	bMap, bIsMap := before.(map[string]any)
-	aMap, aIsMap := after.(map[string]any)
-	if bIsMap && aIsMap {
-		return walkMaps(path, bMap, aMap)
-	}
-
-	// use named-list diffing if elements carry "name" keys,
-	// otherwise treat the whole slice as a scalar value.
-	bSlice, bIsSlice := before.([]any)
-	aSlice, aIsSlice := after.([]any)
-	if bIsSlice && aIsSlice {
-		if hasNamedElements(bSlice) || hasNamedElements(aSlice) {
-			return walkNamedList(path, bSlice, aSlice)
-		}
-		return []FieldChange{{Path: path, Before: before, After: after}}
-	}
-
-	return []FieldChange{{Path: path, Before: before, After: after}}
-}
-
-func walkNamedList(path FieldPath, before, after []any) []FieldChange {
-	beforeByName := indexByName(before)
-	afterByName := indexByName(after)
-
-	var changes []FieldChange
-
-	for name, beforeItem := range beforeByName {
-		itemPath := appendSeg(path, PathSegment{Kind: SegmentNamedListItem, Value: name})
-		if afterItem, ok := afterByName[name]; ok {
-			bMap, bOK := beforeItem.(map[string]any)
-			aMap, aOK := afterItem.(map[string]any)
-			if bOK && aOK {
-				changes = append(changes, walkMaps(itemPath, bMap, aMap)...)
-			} else {
-				changes = append(changes, walkValues(itemPath, beforeItem, afterItem)...)
-			}
-		} else {
-			changes = append(changes, FieldChange{Path: itemPath, Before: beforeItem})
-		}
-	}
-
-	for name, afterItem := range afterByName {
-		if _, ok := beforeByName[name]; !ok {
-			itemPath := appendSeg(path, PathSegment{Kind: SegmentNamedListItem, Value: name})
-			changes = append(changes, FieldChange{Path: itemPath, After: afterItem})
-		}
-	}
-
-	return changes
-}
-
-func appendSeg(path FieldPath, seg PathSegment) FieldPath {
-	out := make(FieldPath, len(path)+1)
-	copy(out, path)
-	out[len(path)] = seg
-	return out
-}
-
-// Kubernetes lists are homogeneous, so checking the
-// first element is sufficient to decide whether the whole list should be
-// diffed by name rather than treated as a scalar value.
-func hasNamedElements(items []any) bool {
-	if len(items) == 0 {
-		return false
-	}
-	m, ok := items[0].(map[string]any)
-	if !ok {
-		return false
-	}
-	_, has := m["name"]
-	return has
-}
-
-func indexByName(items []any) map[string]any {
-	result := make(map[string]any, len(items))
-	for _, item := range items {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		name, ok := m["name"].(string)
-		if ok && name != "" {
-			result[name] = m
-		}
-	}
-	return result
 }

@@ -116,14 +116,17 @@ func ruleImageChanged(c diff.Change) []RiskFlag {
 		if f.Path.Last().Value != "image" {
 			continue
 		}
-		if f.Before != f.After {
-			flags = append(flags, RiskFlag{
-				Severity: Medium,
-				Rule:     "image-changed",
-				Message:  fmt.Sprintf("image changed: %v → %v", f.Before, f.After),
-				Path:     f.Path.String(),
-			})
+		before, bOK := f.Before.(string)
+		after, aOK := f.After.(string)
+		if !bOK || !aOK || before == after {
+			continue
 		}
+		flags = append(flags, RiskFlag{
+			Severity: Medium,
+			Rule:     "image-changed",
+			Message:  fmt.Sprintf("image changed: %s → %s", before, after),
+			Path:     f.Path.String(),
+		})
 	}
 	return flags
 }
@@ -134,7 +137,19 @@ func ruleEnvVarRemoved(c diff.Change) []RiskFlag {
 	}
 	var flags []RiskFlag
 	for _, f := range c.Fields {
-		if f.Path.ParentValue() != "env" || f.After != nil {
+		if f.After != nil {
+			continue
+		}
+		if f.Path.Last().Value == "env" {
+			flags = append(flags, RiskFlag{
+				Severity: High,
+				Rule:     "env-var-removed",
+				Message:  "all environment variables removed",
+				Path:     f.Path.String(),
+			})
+			continue
+		}
+		if f.Path.ParentValue() != "env" {
 			continue
 		}
 		flags = append(flags, RiskFlag{
@@ -220,13 +235,19 @@ func ruleVolumeMountRemoved(c diff.Change) []RiskFlag {
 	}
 	var flags []RiskFlag
 	for _, f := range c.Fields {
-		if f.Path.ParentValue() != "volumeMounts" || f.After != nil {
+		isWholeListRemoval := f.Path.Last().Value == "volumeMounts"
+		isNamedItemRemoval := f.Path.ParentValue() == "volumeMounts"
+		if (!isWholeListRemoval && !isNamedItemRemoval) || f.After != nil {
 			continue
+		}
+		label := f.Path.Last().Value
+		if isWholeListRemoval {
+			label = "all mounts"
 		}
 		flags = append(flags, RiskFlag{
 			Severity: High,
 			Rule:     "volume-mount-removed",
-			Message:  fmt.Sprintf("volume mount removed: %s", f.Path.Last().Value),
+			Message:  fmt.Sprintf("volume mount removed: %s", label),
 			Path:     f.Path.String(),
 		})
 	}

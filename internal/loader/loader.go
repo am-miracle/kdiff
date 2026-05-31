@@ -7,12 +7,24 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
-// load reads the file at path and returns its YAML documents
-// multi-document files separated by --- are split into individual documents
-// empty documents (including the implicit one before a leading ---) are dropped
+// Load reads a YAML file or directory and returns all documents found.
+// For directories, every .yaml and .yml file is loaded in alphabetical order.
+// Multi-document files separated by --- are split into individual documents.
 func Load(path string) ([][]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if info.IsDir() {
+		return loadDir(path)
+	}
+	return loadFile(path)
+}
+
+func loadFile(path string) ([][]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
@@ -24,10 +36,40 @@ func Load(path string) ([][]byte, error) {
 	return docs, nil
 }
 
+func loadDir(path string) ([][]byte, error) {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading directory %s: %w", path, err)
+	}
+
+	// os.ReadDir returns entries sorted by name already.
+	var docs [][]byte
+	found := false
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		ext := filepath.Ext(e.Name())
+		if ext != ".yaml" && ext != ".yml" {
+			continue
+		}
+		found = true
+		fileDocs, err := loadFile(filepath.Join(path, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		docs = append(docs, fileDocs...)
+	}
+
+	if !found {
+		return nil, fmt.Errorf("%s: directory contains no YAML files", path)
+	}
+	return docs, nil
+}
+
 // splitDocuments splits a YAML byte slice on --- document separators.
 // A separator is a line that contains only "---" with optional surrounding
-// whitespace. Empty documents produced by consecutive separators are dropped
-
+// whitespace. Empty documents produced by consecutive separators are dropped.
 func splitDocuments(data []byte) [][]byte {
 	var docs [][]byte
 	var cur bytes.Buffer
